@@ -1,0 +1,8 @@
+{
+  "/_not-found/page": "/_not-found",
+  "/meetings/[id]/page": "/meetings/[id]",
+  "/meetings/page": "/meetings",
+  "/page": "/",
+  "/settings/page": "/settings",
+  "/n/[token]/page": "/n/[token]"
+}

@@ -1,0 +1,200 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { drizzle, type SqliteRemoteDatabase } from "drizzle-orm/sqlite-proxy";
+import * as schema from "./schema";
+
+type SchemaDB = SqliteRemoteDatabase<typeof schema>;
+
+let rawDbInstance: DatabaseSync | null = null;
+let drizzleInstance: SchemaDB | null = null;
+let initializedPath: string | null = null;
+
+function resolveDbPath(): string {
+  const envUrl = process.env.DATABASE_URL?.trim() || "./data/callnotes.db";
+  if (envUrl === ":memory:") return ":memory:";
+  const cleaned = envUrl.replace(/^file:/, "");
+  return path.isAbsolute(cleaned) ? cleaned : path.resolve(process.cwd(), cleaned);
+}
+
+function runMigrations(sqlite: DatabaseSync): void {
+  sqlite.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+
+    CREATE TABLE IF NOT EXISTS meetings (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL DEFAULT 'Untitled Meeting',
+      host_name TEXT NOT NULL DEFAULT 'You',
+      source_mode TEXT NOT NULL DEFAULT 'mic',
+      language TEXT NOT NULL DEFAULT 'en',
+      status TEXT NOT NULL DEFAULT 'recording',
+      started_at TEXT NOT NULL,
+      ended_at TEXT,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      audio_path TEXT,
+      share_token TEXT,
+      share_revoked INTEGER NOT NULL DEFAULT 0,
+      speaker_aliases_json TEXT NOT NULL DEFAULT '{}',
+      rolling_summary TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_meetings_share_token ON meetings(share_token);
+    CREATE INDEX IF NOT EXISTS idx_meetings_created_at ON meetings(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS transcript_segments (
+      id TEXT PRIMARY KEY,
+      meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+      seq INTEGER NOT NULL,
+      speaker_id TEXT NOT NULL,
+      speaker_label TEXT NOT NULL,
+      channel INTEGER NOT NULL DEFAULT 0,
+      text TEXT NOT NULL,
+      start_ms INTEGER NOT NULL,
+      end_ms INTEGER NOT NULL,
+      is_final INTEGER NOT NULL DEFAULT 1,
+      confidence REAL NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_segments_meeting_seq ON transcript_segments(meeting_id, seq);
+
+    CREATE TABLE IF NOT EXISTS highlights (
+      id TEXT PRIMARY KEY,
+      meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+      timestamp_ms INTEGER NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      excerpt TEXT NOT NULL DEFAULT '',
+      segment_id TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_highlights_meeting ON highlights(meeting_id, timestamp_ms);
+
+    CREATE TABLE IF NOT EXISTS notes (
+      id TEXT PRIMARY KEY,
+      meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      summary_json TEXT NOT NULL DEFAULT '[]',
+      decisions_json TEXT NOT NULL DEFAULT '[]',
+      topics_json TEXT NOT NULL DEFAULT '[]',
+      open_questions_json TEXT NOT NULL DEFAULT '[]',
+      language TEXT NOT NULL DEFAULT 'en',
+      raw_json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_notes_meeting ON notes(meeting_id);
+
+    CREATE TABLE IF NOT EXISTS action_items (
+      id TEXT PRIMARY KEY,
+      meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+      task TEXT NOT NULL,
+      owner TEXT NOT NULL DEFAULT 'Unassigned',
+      due_date TEXT,
+      timestamp_ms INTEGER NOT NULL DEFAULT 0,
+      completed INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_action_items_meeting ON action_items(meeting_id, timestamp_ms);
+
+    CREATE TABLE IF NOT EXISTS webhook_logs (
+      id TEXT PRIMARY KEY,
+      meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+      action_item_id TEXT,
+      format TEXT NOT NULL,
+      url TEXT NOT NULL,
+      status_code INTEGER,
+      success INTEGER NOT NULL DEFAULT 0,
+      payload_json TEXT NOT NULL,
+      response_body TEXT NOT NULL DEFAULT '',
+      attempts INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_webhook_logs_meeting ON webhook_logs(meeting_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS settings (
+      id TEXT PRIMARY KEY,
+      webhook_url TEXT NOT NULL DEFAULT '',
+      webhook_format TEXT NOT NULL DEFAULT 'generic',
+      default_language TEXT NOT NULL DEFAULT 'en',
+      default_name TEXT NOT NULL DEFAULT 'You',
+      updated_at TEXT NOT NULL
+    );
+  `);
+}
+
+function normalizeParam(val: unknown): SQLInputValue {
+  if (val === undefined || val === null) return null;
+  if (typeof val === "boolean") return val ? 1 : 0;
+  if (val instanceof Date) return val.toISOString();
+  if (typeof val === "number" || typeof val === "string" || typeof val === "bigint") {
+    return val;
+  }
+  if (val instanceof Uint8Array) return val;
+  return String(val);
+}
+
+export function getRawDb(): DatabaseSync {
+  const targetPath = resolveDbPath();
+  if (rawDbInstance && initializedPath === targetPath) {
+    return rawDbInstance;
+  }
+
+  if (rawDbInstance) {
+    rawDbInstance.close();
+    rawDbInstance = null;
+    drizzleInstance = null;
+  }
+
+  if (targetPath !== ":memory:") {
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  }
+
+  const sqlite = new DatabaseSync(targetPath);
+  runMigrations(sqlite);
+  rawDbInstance = sqlite;
+  initializedPath = targetPath;
+  return sqlite;
+}
+
+export function getDb(): SchemaDB {
+  const sqlite = getRawDb();
+  if (drizzleInstance) return drizzleInstance;
+
+  drizzleInstance = drizzle(
+    async (sqlStr, params, method) => {
+      const boundParams = (params ?? []).map(normalizeParam);
+      const stmt = sqlite.prepare(sqlStr);
+
+      if (method === "run") {
+        stmt.run(...boundParams);
+        return { rows: [] };
+      }
+
+      stmt.setReturnArrays(true);
+      if (method === "get") {
+        const row = stmt.get(...boundParams) as unknown[] | undefined;
+        return { rows: row as unknown as unknown[] };
+      }
+
+      const rows = stmt.all(...boundParams) as unknown as unknown[][];
+      return { rows };
+    },
+    { schema }
+  );
+
+  return drizzleInstance;
+}
+
+export function resetDbForTests(): void {
+  if (rawDbInstance) {
+    rawDbInstance.close();
+    rawDbInstance = null;
+  }
+  drizzleInstance = null;
+  initializedPath = null;
+}
